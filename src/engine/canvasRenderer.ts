@@ -158,72 +158,98 @@ async function drawSlotLayer(
     ctx.restore();
   }
 
-  // Clipped content pass
-  ctx.save();
-  traceSlotShapePath(ctx, layer.shape, w, h, layer.borderRadius);
-  ctx.clip();
+  // Clipped content pass (with optional custom Photoshop alpha mask via offscreen canvas)
+  const maskImg = layer.maskDataUrl ? await loadImageCached(layer.maskDataUrl).catch(() => null) : null;
 
-  if (layer.photo) {
-    const rawImg = await loadImageCached(layer.photo.src).catch(() => null);
-    if (rawImg) {
-      const processed = getProcessedPhotoCanvas(
-        rawImg,
-        layer.photo.assetId,
-        layer.photo.adjustments,
-        opts.maxPhotoProcessDim,
-      );
+  const drawSlotInterior = async (targetCtx: CanvasRenderingContext2D) => {
+    if (layer.photo) {
+      const rawImg = await loadImageCached(layer.photo.src).catch(() => null);
+      if (rawImg) {
+        const processed = getProcessedPhotoCanvas(
+          rawImg,
+          layer.photo.assetId,
+          layer.photo.adjustments,
+          opts.maxPhotoProcessDim,
+        );
 
-      const pw = processed.width;
-      const ph = processed.height;
-      const baseScale =
-        layer.photo.transform.fit === 'contain'
-          ? Math.min(w / pw, h / ph)
-          : Math.max(w / pw, h / ph);
+        const pw = processed.width;
+        const ph = processed.height;
+        const baseScale =
+          layer.photo.transform.fit === 'contain'
+            ? Math.min(w / pw, h / ph)
+            : Math.max(w / pw, h / ph);
 
-      const finalScale = baseScale * layer.photo.transform.scale;
-      const drawW = pw * finalScale;
-      const drawH = ph * finalScale;
-      const offsetX = (layer.photo.transform.offsetX / 100) * w;
-      const offsetY = (layer.photo.transform.offsetY / 100) * h;
+        const finalScale = baseScale * layer.photo.transform.scale;
+        const drawW = pw * finalScale;
+        const drawH = ph * finalScale;
+        const offsetX = (layer.photo.transform.offsetX / 100) * w;
+        const offsetY = (layer.photo.transform.offsetY / 100) * h;
 
-      ctx.save();
-      ctx.translate(offsetX, offsetY);
-      if (layer.photo.transform.rotation) {
-        ctx.rotate((layer.photo.transform.rotation * Math.PI) / 180);
+        targetCtx.save();
+        targetCtx.translate(offsetX, offsetY);
+        if (layer.photo.transform.rotation) {
+          targetCtx.rotate((layer.photo.transform.rotation * Math.PI) / 180);
+        }
+        targetCtx.scale(layer.photo.transform.flipX ? -1 : 1, layer.photo.transform.flipY ? -1 : 1);
+        targetCtx.imageSmoothingEnabled = true;
+        targetCtx.imageSmoothingQuality = 'high';
+        targetCtx.drawImage(processed, -drawW / 2, -drawH / 2, drawW, drawH);
+        targetCtx.restore();
       }
-      ctx.scale(layer.photo.transform.flipX ? -1 : 1, layer.photo.transform.flipY ? -1 : 1);
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(processed, -drawW / 2, -drawH / 2, drawW, drawH);
-      ctx.restore();
+    } else if (opts.drawPlaceholders !== false) {
+      // Elegant minimal empty slot placeholder
+      targetCtx.fillStyle = layer.placeholderColor || '#26272C';
+      targetCtx.fillRect(-w / 2, -h / 2, w, h);
+
+      // Subtle cross-hair lines
+      targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      targetCtx.lineWidth = Math.max(1.5, Math.min(w, h) * 0.004);
+      targetCtx.setLineDash([Math.max(6, Math.min(w, h) * 0.02), Math.max(6, Math.min(w, h) * 0.02)]);
+      targetCtx.strokeRect(-w / 2 + 8, -h / 2 + 8, Math.max(1, w - 16), Math.max(1, h - 16));
+      targetCtx.setLineDash([]);
+
+      // Label
+      const fontSize = Math.max(16, Math.min(44, Math.round(Math.min(w, h) * 0.095)));
+      targetCtx.fillStyle = 'rgba(245, 245, 247, 0.65)';
+      targetCtx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif`;
+      targetCtx.textAlign = 'center';
+      targetCtx.textBaseline = 'middle';
+      targetCtx.fillText(layer.placeholderLabel || layer.name, 0, -fontSize * 0.35);
+
+      const subSize = Math.max(11, Math.round(fontSize * 0.52));
+      targetCtx.fillStyle = 'rgba(245, 245, 247, 0.38)';
+      targetCtx.font = `400 ${subSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif`;
+      targetCtx.fillText('Tarik foto ke sini', 0, fontSize * 0.62);
     }
-  } else if (opts.drawPlaceholders !== false) {
-    // Elegant minimal empty slot placeholder
-    ctx.fillStyle = layer.placeholderColor || '#26272C';
-    ctx.fillRect(-w / 2, -h / 2, w, h);
+  };
 
-    // Subtle cross-hair lines
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-    ctx.lineWidth = Math.max(1.5, Math.min(w, h) * 0.004);
-    ctx.setLineDash([Math.max(6, Math.min(w, h) * 0.02), Math.max(6, Math.min(w, h) * 0.02)]);
-    ctx.strokeRect(-w / 2 + 8, -h / 2 + 8, Math.max(1, w - 16), Math.max(1, h - 16));
-    ctx.setLineDash([]);
+  if (maskImg) {
+    const offW = Math.max(1, Math.round(w * opts.scale));
+    const offH = Math.max(1, Math.round(h * opts.scale));
+    const offCanvas = document.createElement('canvas');
+    offCanvas.width = offW;
+    offCanvas.height = offH;
+    const offCtx = offCanvas.getContext('2d');
+    if (offCtx) {
+      offCtx.save();
+      offCtx.scale(opts.scale, opts.scale);
+      offCtx.translate(w / 2, h / 2);
+      traceSlotShapePath(offCtx, layer.shape, w, h, layer.borderRadius);
+      offCtx.clip();
+      await drawSlotInterior(offCtx);
+      offCtx.restore();
 
-    // Label
-    const fontSize = Math.max(16, Math.min(44, Math.round(Math.min(w, h) * 0.095)));
-    ctx.fillStyle = 'rgba(245, 245, 247, 0.65)';
-    ctx.font = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(layer.placeholderLabel || layer.name, 0, -fontSize * 0.35);
-
-    const subSize = Math.max(11, Math.round(fontSize * 0.52));
-    ctx.fillStyle = 'rgba(245, 245, 247, 0.38)';
-    ctx.font = `400 ${subSize}px -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif`;
-    ctx.fillText('Tarik foto ke sini', 0, fontSize * 0.62);
+      offCtx.globalCompositeOperation = 'destination-in';
+      offCtx.drawImage(maskImg, 0, 0, offW, offH);
+      ctx.drawImage(offCanvas, -w / 2, -h / 2, w, h);
+    }
+  } else {
+    ctx.save();
+    traceSlotShapePath(ctx, layer.shape, w, h, layer.borderRadius);
+    ctx.clip();
+    await drawSlotInterior(ctx);
+    ctx.restore();
   }
-
-  ctx.restore();
 
   // Optional stroke/border on slot frame
   if (layer.borderWidth > 0) {

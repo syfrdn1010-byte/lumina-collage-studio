@@ -93,6 +93,29 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Semua');
 
+  const categoryStats = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of presets) {
+      counts.set(p.category, (counts.get(p.category) || 0) + 1);
+    }
+    const ordered: { name: string; count: number }[] = [{ name: 'Semua', count: presets.length }];
+    const seen = new Set<string>(['Semua']);
+    for (const cat of PRESET_CATEGORIES) {
+      if (cat === 'Semua') continue;
+      const c = counts.get(cat) || 0;
+      if (c > 0) {
+        ordered.push({ name: cat, count: c });
+        seen.add(cat);
+      }
+    }
+    for (const [cat, c] of counts.entries()) {
+      if (!seen.has(cat) && c > 0) {
+        ordered.push({ name: cat, count: c });
+      }
+    }
+    return ordered;
+  }, [presets]);
+
   const filteredPresets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return presets.filter((p) => {
@@ -118,7 +141,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
           onClick={() => onChangeTab('presets')}
         >
           <LayoutGrid size={13} />
-          <span>Preset</span>
+          <span>Preset ({presets.length})</span>
         </button>
         <button
           id="tab-left-layers"
@@ -189,20 +212,20 @@ export const LeftDock: React.FC<LeftDockProps> = ({
               id="input-search-presets"
               className="field-input"
               style={{ paddingLeft: 28 }}
-              placeholder="Cari preset kolase…"
+              placeholder={`Cari dari ${presets.length} template kolase…`}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
 
           <div className="category-chips">
-            {PRESET_CATEGORIES.map((cat) => (
+            {categoryStats.map((cat) => (
               <button
-                key={cat}
-                className={`cat-chip ${selectedCategory === cat ? 'active' : ''}`}
-                onClick={() => setSelectedCategory(cat)}
+                key={cat.name}
+                className={`cat-chip ${selectedCategory === cat.name ? 'active' : ''}`}
+                onClick={() => setSelectedCategory(cat.name)}
               >
-                {cat}
+                {cat.name} ({cat.count})
               </button>
             ))}
           </div>
@@ -249,7 +272,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                     title={`Gunakan template "${preset.name}"`}
                   >
                     {preset.thumbnailDataUrl ? (
-                      <img src={preset.thumbnailDataUrl} alt={preset.name} />
+                      <img src={preset.thumbnailDataUrl} alt={preset.name} loading="lazy" />
                     ) : (
                       <div
                         style={{

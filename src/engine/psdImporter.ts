@@ -50,6 +50,52 @@ function canvasToDataUrl(canvas: HTMLCanvasElement | undefined): string | undefi
   }
 }
 
+/**
+ * Converts a grayscale Photoshop mask canvas into a white-with-alpha PNG data URL
+ * suitable for Canvas 2D destination-in masking.
+ */
+function maskCanvasToAlphaUrl(maskCanvas: HTMLCanvasElement | undefined): {
+  dataUrl?: string;
+  fillRatio: number;
+} {
+  if (!maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) {
+    return { fillRatio: 1 };
+  }
+  const w = maskCanvas.width;
+  const h = maskCanvas.height;
+  const srcCtx = maskCanvas.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx) return { fillRatio: 1 };
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+
+  const step = Math.max(1, Math.floor((w * h) / 6000));
+  let total = 0;
+  let white = 0;
+  for (let i = 0; i < w * h; i += step) {
+    total++;
+    if (srcData[i * 4] > 128) white++;
+  }
+  const fillRatio = total > 0 ? white / total : 1;
+  if (fillRatio >= 0.992 || fillRatio <= 0.05) {
+    return { fillRatio };
+  }
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx) return { fillRatio };
+  const outImg = outCtx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const off = i * 4;
+    outImg.data[off] = 255;
+    outImg.data[off + 1] = 255;
+    outImg.data[off + 2] = 255;
+    outImg.data[off + 3] = srcData[off];
+  }
+  outCtx.putImageData(outImg, 0, 0);
+  return { dataUrl: outCanvas.toDataURL('image/png'), fillRatio };
+}
+
 function analyzeCanvasAlphaStats(canvas: HTMLCanvasElement): {
   opaqueRatio: number;
   isSolidRect: boolean;
@@ -59,7 +105,7 @@ function analyzeCanvasAlphaStats(canvas: HTMLCanvasElement): {
   const w = canvas.width;
   const h = canvas.height;
   const data = ctx.getImageData(0, 0, w, h).data;
-  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4000)));
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 5000)));
   let total = 0;
   let opaque = 0;
   let firstR = -1;
@@ -91,11 +137,20 @@ function analyzeCanvasAlphaStats(canvas: HTMLCanvasElement): {
   const uniformRatio = opaque > 0 ? colorMatches / opaque : 0;
   return {
     opaqueRatio,
-    isSolidRect: opaqueRatio > 0.86 && uniformRatio > 0.82,
+    isSolidRect: opaqueRatio > 0.96 && uniformRatio > 0.84,
   };
 }
 
-interface FlattenedPsdLayer {
+function clampRect(x: number, y: number, w: number, h: number, docW: number, docH: number) {
+  const nx = Math.max(0, Math.round(x));
+  const ny = Math.max(0, Math.round(y));
+  const x2 = Math.min(docW, Math.round(x + w));
+  const y2 = Math.min(docH, Math.round(y + h));
+  return { x: nx, y: ny, width: Math.max(12, x2 - nx), height: Math.max(12, y2 - ny) };
+}
+
+interface FlattenedPsdItem {
+  kind: 'masked-slot' | 'layer';
   layer: PsdLayer;
   fullName: string;
   effectiveOpacity: number;
@@ -109,8 +164,8 @@ function flattenPsdTree(
   prefix = '',
   parentOpacity = 1,
   parentVisible = true,
-  acc: FlattenedPsdLayer[] = [],
-): FlattenedPsdLayer[] {
+  acc: FlattenedPsdItem[] = [],
+): FlattenedPsdItem[] {
   if (!children) return acc;
 
   for (let i = 0; i < children.length; i++) {
@@ -121,11 +176,46 @@ function flattenPsdTree(
     const visible = parentVisible && !child.hidden;
 
     if (child.children && child.children.length > 0) {
+      // Recognize Canva / Photoshop masked photo slot groups (e.g., "Mask" group wrapping a Bitmap)
+      const hasMaskBounds =
+        child.mask &&
+        child.mask.right !== undefined &&
+        child.mask.left !== undefined &&
+        child.mask.right - child.mask.left > 20 &&
+        (child.mask.bottom ?? 0) - (child.mask.top ?? 0) > 20;
+
+      const leafs: PsdLayer[] = [];
+      const collect = (arr?: PsdLayer[]) => {
+        for (const c of arr || []) {
+          if (c.hidden) continue;
+          if (c.children && c.children.length > 0) collect(c.children);
+          else leafs.push(c);
+        }
+      };
+      collect(child.children);
+
+      const hasPhotoChild = leafs.some((c) => c.placedLayer || c.canvas);
+      const hasTextChild = leafs.some((c) => c.text?.text);
+
+      if (hasMaskBounds && hasPhotoChild && !hasTextChild && leafs.length <= 2) {
+        acc.push({
+          kind: 'masked-slot',
+          layer: child,
+          fullName,
+          effectiveOpacity: Math.max(0, Math.min(1, opacity)),
+          effectiveVisible: visible,
+          isClipBase: false,
+          index: acc.length,
+        });
+        continue;
+      }
+
       flattenPsdTree(child.children, fullName, opacity, visible, acc);
     } else {
       const nextSibling = children[i + 1];
       const isClipBase = Boolean(nextSibling && nextSibling.clipping);
       acc.push({
+        kind: 'layer',
         layer: child,
         fullName,
         effectiveOpacity: Math.max(0, Math.min(1, opacity)),
@@ -156,32 +246,89 @@ export async function parsePsdTemplate(
   const rawDpi = psd.imageResources?.resolutionInfo?.horizontalResolution;
   const dpi = rawDpi && rawDpi >= 72 && rawDpi <= 600 ? Math.round(rawDpi) : 300;
 
-  const flatLayers = flattenPsdTree(psd.children);
+  let backgroundColor = '#FFFFFF';
+  const flatItems = flattenPsdTree(psd.children);
+  const hasMaskedOrInsetSlot = flatItems.some(
+    (it) =>
+      it.kind === 'masked-slot' ||
+      (it.layer.placedLayer &&
+        ((it.layer.right ?? 0) - (it.layer.left ?? 0)) * ((it.layer.bottom ?? 0) - (it.layer.top ?? 0)) <
+          docArea * 0.9),
+  );
+
   const candidates: ImportedCandidateLayer[] = [];
 
-  for (const item of flatLayers) {
-    const { layer, fullName, effectiveOpacity, effectiveVisible, isClipBase, index } = item;
+  for (const item of flatItems) {
+    const { kind, layer, fullName, effectiveOpacity, effectiveVisible, isClipBase, index } = item;
+    const blendMode = mapPsdBlendMode(layer.blendMode);
+
+    if (kind === 'masked-slot' && layer.mask) {
+      const mx = layer.mask.left ?? 0;
+      const my = layer.mask.top ?? 0;
+      const mw = (layer.mask.right ?? 0) - mx;
+      const mh = (layer.mask.bottom ?? 0) - my;
+      const clamped = clampRect(mx, my, mw, mh, docWidth, docHeight);
+      const maskInfo = maskCanvasToAlphaUrl(layer.mask.canvas);
+
+      candidates.push({
+        id: `psd-mask-slot-${index}-${Date.now()}`,
+        name: fullName,
+        x: clamped.x,
+        y: clamped.y,
+        width: clamped.width,
+        height: clamped.height,
+        opacity: effectiveOpacity,
+        visible: effectiveVisible,
+        blendMode,
+        suggestedRole: 'slot',
+        role: 'slot',
+        reason: 'Grup Mask PSD/Canva otomatis terdeteksi sebagai slot foto presisi',
+        maskDataUrl: maskInfo.dataUrl,
+      });
+      continue;
+    }
+
+    // Handle vector fill background layers (Path 1 / Path 2 from Canva/Photoshop exports)
+    if (layer.vectorFill && layer.vectorFill.type === 'color' && !layer.canvas && !layer.text?.text) {
+      const mx = layer.mask?.left ?? layer.left ?? 0;
+      const my = layer.mask?.top ?? layer.top ?? 0;
+      const mw = (layer.mask?.right ?? layer.right ?? docWidth) - mx;
+      const mh = (layer.mask?.bottom ?? layer.bottom ?? docHeight) - my;
+      if ((mw * mh) / docArea >= 0.94) {
+        backgroundColor = rgbColorToHex(
+          layer.vectorFill.color as { r?: number; g?: number; b?: number },
+        );
+      }
+      continue;
+    }
+
     const left = layer.left ?? 0;
     const top = layer.top ?? 0;
     const right = layer.right ?? (layer.canvas ? left + layer.canvas.width : left);
     const bottom = layer.bottom ?? (layer.canvas ? top + layer.canvas.height : top);
-    const width = Math.max(1, right - left);
-    const height = Math.max(1, bottom - top);
-    const areaRatio = (width * height) / docArea;
+    const rawWidth = Math.max(1, right - left);
+    const rawHeight = Math.max(1, bottom - top);
+    const clamped = clampRect(left, top, rawWidth, rawHeight, docWidth, docHeight);
+    const areaRatio = (clamped.width * clamped.height) / docArea;
 
-    // Skip empty invisible helper layers that have no pixels and no text
     if (!layer.canvas && !layer.text?.text && !layer.placedLayer) {
       continue;
     }
 
     const previewDataUrl = canvasToDataUrl(layer.canvas);
-    const maskDataUrl = canvasToDataUrl(layer.mask?.canvas);
-    const blendMode = mapPsdBlendMode(layer.blendMode);
+    const maskInfo = maskCanvasToAlphaUrl(layer.mask?.canvas);
 
     let suggestedRole: ImportLayerRole = 'image';
     let reason = 'Layer grafis / dekorasi overlay dari PSD';
     let textContent: string | undefined;
     let textStyle: ImportedCandidateLayer['textStyle'];
+
+    const stats = layer.canvas ? analyzeCanvasAlphaStats(layer.canvas) : { opaqueRatio: 1, isSolidRect: false };
+    const exactFullCanvas =
+      Math.abs(left) <= 6 &&
+      Math.abs(top) <= 6 &&
+      Math.abs(rawWidth - docWidth) <= 12 &&
+      Math.abs(rawHeight - docHeight) <= 12;
 
     if (layer.text?.text && layer.text.text.trim().length > 0) {
       suggestedRole = 'text';
@@ -197,25 +344,27 @@ export async function parsePsdTemplate(
     } else if (BACKGROUND_NAME_REGEX.test(layer.name || '') && areaRatio > 0.85 && index === 0) {
       suggestedRole = 'image';
       reason = 'Layer latar belakang dokumen PSD';
+    } else if (stats.opaqueRatio < 0.985 && !SLOT_NAME_REGEX.test(layer.name || '')) {
+      suggestedRole = 'image';
+      reason = 'Layer grafis/frame transparan dari PSD dipertahankan sebagai overlay';
+    } else if (exactFullCanvas && hasMaskedOrInsetSlot && !SLOT_NAME_REGEX.test(layer.name || '')) {
+      suggestedRole = 'image';
+      reason = 'Latar belakang artwork penuh dari template PSD';
     } else if (SLOT_NAME_REGEX.test(layer.name || '') || SLOT_NAME_REGEX.test(fullName)) {
       suggestedRole = 'slot';
       reason = 'Nama layer cocok dengan pola slot foto (Foto / Slot / Frame)';
-    } else if (layer.placedLayer) {
+    } else if (layer.placedLayer && areaRatio >= 0.025) {
       suggestedRole = 'slot';
-      reason = 'Smart Object PSD otomatis dijadikan slot foto';
+      reason = 'Smart Object foto PSD otomatis dijadikan slot foto';
     } else if (isClipBase && areaRatio >= 0.02 && areaRatio <= 0.85) {
       suggestedRole = 'slot';
       reason = 'Layer dasar Clipping Mask PSD terdeteksi sebagai slot foto';
-    } else if (layer.canvas && areaRatio >= 0.025 && areaRatio <= 0.82) {
-      const stats = analyzeCanvasAlphaStats(layer.canvas);
-      if (stats.isSolidRect) {
-        suggestedRole = 'slot';
-        reason = 'Bidang solid berbentuk frame terdeteksi sebagai kandidat slot foto';
-      }
+    } else if (layer.canvas && areaRatio >= 0.025 && areaRatio <= 0.82 && stats.isSolidRect) {
+      suggestedRole = 'slot';
+      reason = 'Bidang solid berbentuk frame terdeteksi sebagai kandidat slot foto';
     }
 
     // If this is a large overlay frame with transparent cutout holes, synthesize photo slots behind it
-    // (skipping cutouts that already match an explicit slot layer in the PSD).
     if (suggestedRole === 'image' && layer.canvas && areaRatio >= 0.65) {
       const ctx = layer.canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
@@ -265,10 +414,10 @@ export async function parsePsdTemplate(
     candidates.push({
       id: `psd-layer-${index}-${Date.now()}`,
       name: fullName,
-      x: left,
-      y: top,
-      width,
-      height,
+      x: suggestedRole === 'slot' ? clamped.x : left,
+      y: suggestedRole === 'slot' ? clamped.y : top,
+      width: suggestedRole === 'slot' ? clamped.width : rawWidth,
+      height: suggestedRole === 'slot' ? clamped.height : rawHeight,
       opacity: effectiveOpacity,
       visible: effectiveVisible,
       blendMode,
@@ -276,7 +425,7 @@ export async function parsePsdTemplate(
       role: suggestedRole,
       reason,
       previewDataUrl,
-      maskDataUrl,
+      maskDataUrl: maskInfo.dataUrl,
       textContent,
       textStyle,
     });
@@ -329,7 +478,7 @@ export async function parsePsdTemplate(
     width: docWidth,
     height: docHeight,
     dpi,
-    backgroundColor: '#FFFFFF',
+    backgroundColor,
     compositePreviewUrl,
     layers: candidates,
   };

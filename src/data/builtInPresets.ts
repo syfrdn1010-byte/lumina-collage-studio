@@ -1,6 +1,9 @@
 import { CollageDocument, TemplatePreset } from '../types/collage';
+import driveManifestRaw from './driveTemplatesManifest.json';
 
 const nowIso = '2026-01-01T00:00:00.000Z';
+
+export const DRIVE_PSD_PRESETS: TemplatePreset[] = driveManifestRaw as unknown as TemplatePreset[];
 
 function makePreset(
   id: string,
@@ -38,7 +41,7 @@ function makePreset(
   };
 }
 
-export const BUILT_IN_PRESETS: TemplatePreset[] = [
+export const STARTER_PRESETS: TemplatePreset[] = [
   makePreset(
     'builtin-wedding-4r',
     'Wedding Arch 4R',
@@ -727,3 +730,6 @@ export const BUILT_IN_PRESETS: TemplatePreset[] = [
     },
   ),
 ];
+
+export const BUILT_IN_PRESETS: TemplatePreset[] = [...STARTER_PRESETS, ...DRIVE_PSD_PRESETS];
+
