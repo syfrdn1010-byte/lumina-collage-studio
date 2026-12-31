@@ -1,0 +1,336 @@
+import { readPsd, Layer as PsdLayer } from 'ag-psd';
+import {
+  BlendMode,
+  ImportedCandidateLayer,
+  ImportedTemplateDraft,
+  ImportLayerRole,
+} from '../types/collage';
+import { computeIoU, detectTransparentCutouts } from './cutoutDetector';
+
+const SLOT_NAME_REGEX =
+  /\b(foto|photo|slot|image|img|gambar|placeholder|insert|pic|picture|pose|box|mask|clip|smart|replace|put\s*here|your\s*photo|frame\s*\d+)\b|^(slot|foto|photo|pose|pic|img)[-_ ]?\d+/i;
+
+const BACKGROUND_NAME_REGEX = /^(background|bg|latar|kanvas|canvas|base)$/i;
+
+function mapPsdBlendMode(mode?: string): BlendMode {
+  switch (mode) {
+    case 'multiply':
+      return 'multiply';
+    case 'screen':
+      return 'screen';
+    case 'overlay':
+      return 'overlay';
+    case 'darken':
+      return 'darken';
+    case 'lighten':
+      return 'lighten';
+    case 'soft light':
+      return 'soft-light';
+    default:
+      return 'source-over';
+  }
+}
+
+function rgbColorToHex(color?: { r?: number; g?: number; b?: number }): string {
+  if (!color) return '#FFFFFF';
+  const r = Math.max(0, Math.min(255, Math.round(color.r ?? 255)));
+  const g = Math.max(0, Math.min(255, Math.round(color.g ?? 255)));
+  const b = Math.max(0, Math.min(255, Math.round(color.b ?? 255)));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b
+    .toString(16)
+    .padStart(2, '0')}`.toUpperCase();
+}
+
+function canvasToDataUrl(canvas: HTMLCanvasElement | undefined): string | undefined {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined;
+  try {
+    return canvas.toDataURL('image/png');
+  } catch {
+    return undefined;
+  }
+}
+
+function analyzeCanvasAlphaStats(canvas: HTMLCanvasElement): {
+  opaqueRatio: number;
+  isSolidRect: boolean;
+} {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { opaqueRatio: 1, isSolidRect: false };
+  const w = canvas.width;
+  const h = canvas.height;
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 4000)));
+  let total = 0;
+  let opaque = 0;
+  let firstR = -1;
+  let firstG = -1;
+  let firstB = -1;
+  let colorMatches = 0;
+
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const off = (y * w + x) * 4;
+      total++;
+      if (data[off + 3] > 220) {
+        opaque++;
+        if (firstR === -1) {
+          firstR = data[off];
+          firstG = data[off + 1];
+          firstB = data[off + 2];
+        }
+        const diff =
+          Math.abs(data[off] - firstR) +
+          Math.abs(data[off + 1] - firstG) +
+          Math.abs(data[off + 2] - firstB);
+        if (diff < 24) colorMatches++;
+      }
+    }
+  }
+
+  const opaqueRatio = total > 0 ? opaque / total : 0;
+  const uniformRatio = opaque > 0 ? colorMatches / opaque : 0;
+  return {
+    opaqueRatio,
+    isSolidRect: opaqueRatio > 0.86 && uniformRatio > 0.82,
+  };
+}
+
+interface FlattenedPsdLayer {
+  layer: PsdLayer;
+  fullName: string;
+  effectiveOpacity: number;
+  effectiveVisible: boolean;
+  isClipBase: boolean;
+  index: number;
+}
+
+function flattenPsdTree(
+  children: PsdLayer[] | undefined,
+  prefix = '',
+  parentOpacity = 1,
+  parentVisible = true,
+  acc: FlattenedPsdLayer[] = [],
+): FlattenedPsdLayer[] {
+  if (!children) return acc;
+
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    const name = child.name || `Layer ${acc.length + 1}`;
+    const fullName = prefix ? `${prefix} / ${name}` : name;
+    const opacity = parentOpacity * (child.opacity !== undefined ? child.opacity : 1);
+    const visible = parentVisible && !child.hidden;
+
+    if (child.children && child.children.length > 0) {
+      flattenPsdTree(child.children, fullName, opacity, visible, acc);
+    } else {
+      const nextSibling = children[i + 1];
+      const isClipBase = Boolean(nextSibling && nextSibling.clipping);
+      acc.push({
+        layer: child,
+        fullName,
+        effectiveOpacity: Math.max(0, Math.min(1, opacity)),
+        effectiveVisible: visible,
+        isClipBase,
+        index: acc.length,
+      });
+    }
+  }
+
+  return acc;
+}
+
+export async function parsePsdTemplate(
+  buffer: ArrayBuffer | Uint8Array,
+  fileName: string,
+): Promise<ImportedTemplateDraft> {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const psd = readPsd(bytes, {
+    skipCompositeImageData: false,
+    skipLayerImageData: false,
+    skipThumbnail: true,
+  });
+
+  const docWidth = Math.max(1, psd.width);
+  const docHeight = Math.max(1, psd.height);
+  const docArea = docWidth * docHeight;
+  const rawDpi = psd.imageResources?.resolutionInfo?.horizontalResolution;
+  const dpi = rawDpi && rawDpi >= 72 && rawDpi <= 600 ? Math.round(rawDpi) : 300;
+
+  const flatLayers = flattenPsdTree(psd.children);
+  const candidates: ImportedCandidateLayer[] = [];
+
+  for (const item of flatLayers) {
+    const { layer, fullName, effectiveOpacity, effectiveVisible, isClipBase, index } = item;
+    const left = layer.left ?? 0;
+    const top = layer.top ?? 0;
+    const right = layer.right ?? (layer.canvas ? left + layer.canvas.width : left);
+    const bottom = layer.bottom ?? (layer.canvas ? top + layer.canvas.height : top);
+    const width = Math.max(1, right - left);
+    const height = Math.max(1, bottom - top);
+    const areaRatio = (width * height) / docArea;
+
+    // Skip empty invisible helper layers that have no pixels and no text
+    if (!layer.canvas && !layer.text?.text && !layer.placedLayer) {
+      continue;
+    }
+
+    const previewDataUrl = canvasToDataUrl(layer.canvas);
+    const maskDataUrl = canvasToDataUrl(layer.mask?.canvas);
+    const blendMode = mapPsdBlendMode(layer.blendMode);
+
+    let suggestedRole: ImportLayerRole = 'image';
+    let reason = 'Layer grafis / dekorasi overlay dari PSD';
+    let textContent: string | undefined;
+    let textStyle: ImportedCandidateLayer['textStyle'];
+
+    if (layer.text?.text && layer.text.text.trim().length > 0) {
+      suggestedRole = 'text';
+      reason = 'Layer teks PSD terdeteksi (dapat diedit ulang)';
+      textContent = layer.text.text.replace(/\r/g, '\n').trim();
+      const style = layer.text.style;
+      const fillColor = style?.fillColor as { r?: number; g?: number; b?: number } | undefined;
+      textStyle = {
+        fontSize: Math.max(14, Math.round(style?.fontSize ?? Math.min(docWidth, docHeight) * 0.045)),
+        fontFamily: style?.font?.name || 'Inter, -apple-system, sans-serif',
+        color: rgbColorToHex(fillColor),
+      };
+    } else if (BACKGROUND_NAME_REGEX.test(layer.name || '') && areaRatio > 0.85 && index === 0) {
+      suggestedRole = 'image';
+      reason = 'Layer latar belakang dokumen PSD';
+    } else if (SLOT_NAME_REGEX.test(layer.name || '') || SLOT_NAME_REGEX.test(fullName)) {
+      suggestedRole = 'slot';
+      reason = 'Nama layer cocok dengan pola slot foto (Foto / Slot / Frame)';
+    } else if (layer.placedLayer) {
+      suggestedRole = 'slot';
+      reason = 'Smart Object PSD otomatis dijadikan slot foto';
+    } else if (isClipBase && areaRatio >= 0.02 && areaRatio <= 0.85) {
+      suggestedRole = 'slot';
+      reason = 'Layer dasar Clipping Mask PSD terdeteksi sebagai slot foto';
+    } else if (layer.canvas && areaRatio >= 0.025 && areaRatio <= 0.82) {
+      const stats = analyzeCanvasAlphaStats(layer.canvas);
+      if (stats.isSolidRect) {
+        suggestedRole = 'slot';
+        reason = 'Bidang solid berbentuk frame terdeteksi sebagai kandidat slot foto';
+      }
+    }
+
+    // If this is a large overlay frame with transparent cutout holes, synthesize photo slots behind it
+    // (skipping cutouts that already match an explicit slot layer in the PSD).
+    if (suggestedRole === 'image' && layer.canvas && areaRatio >= 0.65) {
+      const ctx = layer.canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        const imgData = ctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
+        const cutouts = detectTransparentCutouts(imgData.data, layer.canvas.width, layer.canvas.height);
+        const existingSlots = candidates.filter((c) => c.role === 'slot');
+        cutouts.forEach((rect, cutoutIdx) => {
+          const absRect = {
+            x: left + rect.x,
+            y: top + rect.y,
+            width: rect.width,
+            height: rect.height,
+            confidence: rect.confidence,
+            reason: rect.reason,
+          };
+          const alreadyCovered = existingSlots.some(
+            (s) =>
+              computeIoU(absRect, {
+                x: s.x,
+                y: s.y,
+                width: s.width,
+                height: s.height,
+                confidence: 1,
+                reason: '',
+              }) > 0.55,
+          );
+          if (!alreadyCovered) {
+            candidates.push({
+              id: `psd-cutout-${index}-${cutoutIdx}-${Date.now()}`,
+              name: `Slot Foto ${cutoutIdx + 1} (Cutout ${layer.name || 'Frame'})`,
+              x: absRect.x,
+              y: absRect.y,
+              width: absRect.width,
+              height: absRect.height,
+              opacity: 1,
+              visible: true,
+              blendMode: 'source-over',
+              suggestedRole: 'slot',
+              role: 'slot',
+              reason: rect.reason,
+            });
+          }
+        });
+      }
+    }
+
+    candidates.push({
+      id: `psd-layer-${index}-${Date.now()}`,
+      name: fullName,
+      x: left,
+      y: top,
+      width,
+      height,
+      opacity: effectiveOpacity,
+      visible: effectiveVisible,
+      blendMode,
+      suggestedRole,
+      role: suggestedRole,
+      reason,
+      previewDataUrl,
+      maskDataUrl,
+      textContent,
+      textStyle,
+    });
+  }
+
+  // Fallback for flattened PSDs (no child layers, only composite image)
+  const compositePreviewUrl = canvasToDataUrl(psd.canvas);
+  if (candidates.length === 0 && psd.canvas) {
+    const ctx = psd.canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx) {
+      const imgData = ctx.getImageData(0, 0, psd.canvas.width, psd.canvas.height);
+      const cutouts = detectTransparentCutouts(imgData.data, psd.canvas.width, psd.canvas.height);
+      cutouts.forEach((rect, idx) => {
+        candidates.push({
+          id: `psd-flat-slot-${idx}-${Date.now()}`,
+          name: `Slot Foto ${idx + 1}`,
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+          opacity: 1,
+          visible: true,
+          blendMode: 'source-over',
+          suggestedRole: 'slot',
+          role: 'slot',
+          reason: rect.reason,
+        });
+      });
+    }
+    candidates.push({
+      id: `psd-composite-${Date.now()}`,
+      name: 'Frame PSD (Composite)',
+      x: 0,
+      y: 0,
+      width: docWidth,
+      height: docHeight,
+      opacity: 1,
+      visible: true,
+      blendMode: 'source-over',
+      suggestedRole: 'image',
+      role: 'image',
+      reason: 'Gambar utama PSD flattened',
+      previewDataUrl: compositePreviewUrl,
+    });
+  }
+
+  return {
+    sourceName: fileName.replace(/\.psd$/i, ''),
+    sourceFormat: 'psd',
+    width: docWidth,
+    height: docHeight,
+    dpi,
+    backgroundColor: '#FFFFFF',
+    compositePreviewUrl,
+    layers: candidates,
+  };
+}

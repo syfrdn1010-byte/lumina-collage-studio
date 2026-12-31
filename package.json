@@ -1,0 +1,106 @@
+{
+  "name": "lumina-collage-studio",
+  "productName": "LuminaCollage Studio",
+  "version": "1.0.0",
+  "description": "Aplikasi edit foto dan kolase profesional untuk macOS Apple Silicon dengan impor template PSD/PDF, manajemen preset lokal, dan ekspor cetak 300 DPI.",
+  "author": "LuminaCollage Studio",
+  "license": "MIT",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "dev:electron": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && tsc -p tsconfig.electron.json && electron .\"",
+    "build:renderer": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "npm run build:renderer && npm run build:electron",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run",
+    "generate:samples": "node scripts/generate-sample-templates.mjs",
+    "package:mac:arm64": "npm run build && electron-builder --mac dmg zip --arm64",
+    "package:mac:zip": "npm run build && electron-builder --mac zip --arm64"
+  },
+  "dependencies": {
+    "ag-psd": "^29.0.0",
+    "lucide-react": "^0.475.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7",
+    "wait-on": "^8.0.2"
+  },
+  "build": {
+    "appId": "com.luminacollage.studio",
+    "productName": "LuminaCollage Studio",
+    "copyright": "Copyright © 2026 LuminaCollage Studio",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "sample-templates",
+        "to": "sample-templates",
+        "filter": ["**/*"]
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.photography",
+      "icon": "build/icon.png",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ],
+      "fileAssociations": [
+        {
+          "ext": "lcollage",
+          "name": "LuminaCollage Preset",
+          "role": "Editor"
+        },
+        {
+          "ext": "psd",
+          "name": "Photoshop Document",
+          "role": "Viewer"
+        }
+      ]
+    },
+    "dmg": {
+      "title": "LuminaCollage Studio (Apple Silicon)",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
+  }
+}
